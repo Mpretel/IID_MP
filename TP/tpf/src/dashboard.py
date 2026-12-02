@@ -43,6 +43,8 @@ if not config.DW_DB_PATH.exists():
     st.stop()
 
 obs = load_data(config.DW_DB_PATH.stat().st_mtime)
+# La noche sale del nombre del registro, SC4ssN (ss = sujeto, N = noche): SC4041 es la noche 1 del sujeto 4.
+obs = obs.assign(night=obs["recording_id"].str[-1].astype(int))
 
 # ---------------------------------------------------------------------------
 # Filtros (barra lateral)
@@ -53,18 +55,22 @@ chosen_ages = st.sidebar.multiselect("Grupo etario", age_groups, default=age_gro
 subjects = sorted(obs.loc[obs["age_group"].isin(chosen_ages), "subject_id"].unique())
 chosen_subjects = st.sidebar.multiselect("Sujeto", subjects, default=subjects,
                                          format_func=lambda s: f"Sujeto {s}")
-recordings = sorted(obs.loc[obs["subject_id"].isin(chosen_subjects), "recording_id"].unique())
-chosen_recordings = st.sidebar.multiselect("Noche / registro", recordings, default=recordings)
-channel = st.sidebar.radio("Canal", sorted(obs["channel"].unique()))
+night = st.sidebar.radio("Noche", ["Ambas", "Noche 1", "Noche 2"], horizontal=True)
+chosen_nights = [1, 2] if night == "Ambas" else [int(night[-1])]
+all_channels = sorted(obs["channel"].unique())
+channel_choice = st.sidebar.radio("Canal", ["Ambos"] + all_channels, horizontal=True)
+chosen_channels = all_channels if channel_choice == "Ambos" else [channel_choice]
 chosen_stages = st.sidebar.multiselect("Etapas de sueño", plots.STAGE_ORDER, default=plots.STAGE_ORDER)
 include_artifacts = st.sidebar.checkbox("Incluir épocas marcadas como artefacto", value=False)
 st.sidebar.caption(f"Artefactos: ≥ {config.ARTIFACT_MIN_CLIPPED_SAMPLES} muestras saturadas, "
                    f"señal plana (SD < {config.ARTIFACT_MIN_STD_UV} µV) o valores no finitos.")
-include_outliers = st.sidebar.checkbox("Incluir outliers de Tukey", value=True)
-st.sidebar.caption("Outliers: valores fuera de [Q1 − 1,5·IQR, Q3 + 1,5·IQR] dentro de su registro, canal y etapa, "
-                   "en alguna de 7 métricas. El análisis los incluye; desmarcar permite ver cuánto cambian los resultados.")
+include_outliers = st.sidebar.checkbox("Incluir outliers", value=True)
+st.sidebar.caption("Outliers: épocas cuya distancia de Mahalanobis al centro de su registro, canal y etapa, "
+                   "con 7 métricas, supera Q3 + 1,5·IQR. El análisis las incluye; desmarcar permite ver cuánto cambian los resultados.")
 
-base = obs[obs["recording_id"].isin(chosen_recordings) & (obs["channel"] == channel)]
+selection = obs[obs["subject_id"].isin(chosen_subjects) & obs["night"].isin(chosen_nights)
+                & obs["channel"].isin(chosen_channels)]
+base = selection
 if not include_artifacts:
     base = base[~base["is_artifact"]]
 if not include_outliers:
@@ -83,12 +89,14 @@ if data.empty:
     st.warning("No hay observaciones para la combinación de filtros elegida.")
     st.stop()
 
-n_artifacts = obs.loc[obs["recording_id"].isin(chosen_recordings) & (obs["channel"] == channel), "is_artifact"]
+# Con ambos canales cada época aparece dos veces: las épocas y las horas se cuentan una sola vez.
+n_epochs = len(data[["recording_id", "epoch_number"]].drop_duplicates())
+in_channel = "" if len(chosen_channels) > 1 else f" en {chosen_channels[0]}"
 k1, k2, k3, k4 = st.columns(4)
-k1.metric(f"Épocas en {channel}" + ("" if include_artifacts else ", sin artefactos"), f"{len(data):,}".replace(",", "."))
+k1.metric("Épocas" + in_channel + ("" if include_artifacts else ", sin artefactos"), f"{n_epochs:,}".replace(",", "."))
 k2.metric("Registros", data["recording_id"].nunique())
-k3.metric("Horas", f"{len(data) * config.EPOCH_DURATION_S / 3600:.1f}".replace(".", ","))
-k4.metric(f"Épocas con artefacto en {channel}", f"{100 * n_artifacts.mean():.1f} %".replace(".", ","))
+k3.metric("Horas", f"{n_epochs * config.EPOCH_DURATION_S / 3600:.1f}".replace(".", ","))
+k4.metric("Épocas con artefacto" + in_channel, f"{100 * selection['is_artifact'].mean():.1f} %".replace(".", ","))
 
 # ---------------------------------------------------------------------------
 # Pregunta 1: etapas
@@ -101,11 +109,14 @@ st.caption("Sample Entropy mide la impredecibilidad temporal de la señal: cuant
 
 st.subheader("La potencia se concentra en delta al llegar a N3")
 rel = relative_power_table(data)
-st.plotly_chart(plots.band_power_by_stage(rel, channel), width="stretch", theme=None)
-st.plotly_chart(plots.stage_band_heatmap(rel, channel), width="stretch", theme=None)
+for channel in chosen_channels:
+    st.plotly_chart(plots.band_power_by_stage(rel, channel), width="stretch", theme=None)
+for column, channel in zip(st.columns(len(chosen_channels)), chosen_channels):
+    column.plotly_chart(plots.stage_band_heatmap(rel, channel), width="stretch", theme=None)
 
 st.subheader("Más delta, menos complejidad")
-st.plotly_chart(plots.delta_vs_entropy(data, channel), width="stretch", theme=None)
+for column, channel in zip(st.columns(len(chosen_channels)), chosen_channels):
+    column.plotly_chart(plots.delta_vs_entropy(data, channel), width="stretch", theme=None)
 st.caption("Asociación descriptiva, no causal: ambas variables dependen de la etapa de sueño. "
            "Las diferencias observadas no implican significancia estadística.")
 

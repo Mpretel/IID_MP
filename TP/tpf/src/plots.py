@@ -34,12 +34,7 @@ CHANNEL_INK = {"Fpz-Cz": INK, "Pz-Oz": INK_MUTED}
 METRIC_LABELS = {
     "sample_entropy": "Sample Entropy",
     "delta_rel": "Potencia relativa delta",
-    "alpha_rel": "Potencia relativa alfa",
     "sigma_rel": "Potencia relativa sigma",
-    "delta_abs": "Potencia absoluta delta [µV²]",
-    "total_power": "Potencia total 0.5–30 Hz [µV²]",
-    "peak_to_peak": "Amplitud pico a pico [µV]",
-    "rms": "RMS [µV]",
 }
 
 
@@ -308,3 +303,126 @@ def cube_figure(cube: pd.DataFrame, metric: str = "sigma_rel", highlight: str = 
     fig.update_xaxes(visible=False, range=[-1.2, len(stages) + 2.3])
     fig.update_yaxes(visible=False, range=[-0.9, n_ages + 1.1], scaleanchor="x", scaleratio=1)
     return _style(fig, f"Cubo etapa × grupo etario × canal: {highlight} resaltada", height=460)
+
+
+def mahalanobis_by_stage(view: pd.DataFrame, recording_id: str, channel: str) -> go.Figure:
+    """¿Qué épocas marca la distancia de Mahalanobis? Una caja por etapa, en un registro y canal.
+
+    `view`: salida de quality.mahalanobis_view. La caja va de Q1 a Q3 de la distancia y el
+    bigote llega a la última época dentro del límite de Tukey; los puntos negros son las épocas marcadas.
+    """
+    rng = np.random.default_rng(config.RANDOM_SEED)
+    position = {stage: i for i, stage in enumerate(STAGE_ORDER)}
+    fig = go.Figure()
+    for stage in STAGE_ORDER:
+        values = view.loc[view["stage"] == stage, "distance"]
+        if values.empty:
+            continue
+        limit = view.loc[view["stage"] == stage, "limit"].iat[0]
+        fig.add_trace(go.Box(
+            x=[position[stage]], q1=[values.quantile(0.25)], median=[values.median()], q3=[values.quantile(0.75)],
+            lowerfence=[values.min()], upperfence=[values[values <= limit].max()], width=0.6, boxpoints=False,
+            line=dict(color=STAGE_COLORS[stage], width=2), fillcolor=_with_alpha(STAGE_COLORS[stage], 0.12),
+            hoverinfo="skip", showlegend=False))
+    for flagged, name, color, size in [(False, "Época", _with_alpha(INK_MUTED, 0.35), 4),
+                                       (True, "Outlier (multivariado)", INK, 6)]:
+        pts = view[view["is_stat_outlier"] == flagged]
+        fig.add_trace(go.Scattergl(
+            x=pts["stage"].map(position) + rng.uniform(-0.22, 0.22, len(pts)), y=pts["distance"],
+            mode="markers", marker=dict(color=color, size=size), name=name,
+            customdata=pts[["stage", "epoch_number"]],
+            hovertemplate="%{customdata[0]} · época %{customdata[1]}<br>distancia %{y:.2f}<extra>" + name + "</extra>"))
+    fig.update_xaxes(tickvals=list(position.values()), ticktext=STAGE_ORDER)
+    fig.update_yaxes(title="Distancia de Mahalanobis al centro de la etapa")
+    return _style(fig, f"Outliers multivariados (Mahalanobis + Tukey) · {recording_id} {channel}", height=460)
+
+
+def pca_biplot(pca: dict[str, pd.DataFrame], points_per_stage: int = 600) -> go.Figure:
+    """¿Qué variables separan a las etapas? Izquierda: épocas en PC1-PC2 y centro de cada etapa.
+    Derecha: círculo de correlaciones, el peso de cada variable en cada componente.
+
+    `pca`: salida de multivariate.pca_by_stage. Se dibuja una submuestra fija de épocas por etapa
+    (solo para que la figura sea legible) y los ejes cubren del percentil 0,5 al 99,5; los centros
+    usan todas las épocas.
+    """
+    scores, loadings, variance = pca["scores"], pca["loadings"], pca["variance"]
+    var = variance["varianza explicada"]
+    fig = make_subplots(rows=1, cols=2, column_widths=[0.58, 0.42], horizontal_spacing=0.1,
+                        subplot_titles=["Épocas y centro de cada etapa", "Peso de cada variable"])
+    sample = pd.concat([g.sample(min(len(g), points_per_stage), random_state=config.RANDOM_SEED)
+                        for _, g in scores.groupby("stage_code")])
+    centers = scores.groupby("stage_code")[["PC1", "PC2"]].mean()
+    label_side = {"N1": "bottom center", "REM": "top center"}
+    for stage in STAGE_ORDER:
+        part = sample[sample["stage_code"] == stage]
+        fig.add_trace(go.Scattergl(
+            x=part["PC1"], y=part["PC2"], mode="markers", name=stage, legendgroup=stage,
+            marker=dict(color=STAGE_COLORS[stage], size=4, opacity=0.3, line=dict(width=0)), hoverinfo="skip"),
+            row=1, col=1)
+        fig.add_trace(go.Scatter(
+            x=[centers.loc[stage, "PC1"]], y=[centers.loc[stage, "PC2"]], mode="markers+text", text=[f"<b>{stage}</b>"],
+            textposition=label_side.get(stage, "top center"), textfont=dict(color=INK, size=13),
+            legendgroup=stage, showlegend=False,
+            marker=dict(color=STAGE_COLORS[stage], size=16, line=dict(color=SURFACE, width=2)),
+            hovertemplate=f"Centro de {stage}<br>PC1 %{{x:.2f}} · PC2 %{{y:.2f}}<extra></extra>"), row=1, col=1)
+    low, high = scores[["PC1", "PC2"]].quantile(0.005), scores[["PC1", "PC2"]].quantile(0.995)
+    fig.update_xaxes(range=[low["PC1"], high["PC1"]], title=f"PC1 ({100 * var.iat[0]:.0f} % de la varianza)",
+                     zeroline=True, zerolinecolor=AXIS, row=1, col=1)
+    fig.update_yaxes(range=[low["PC2"], high["PC2"]], title=f"PC2 ({100 * var.iat[1]:.0f} % de la varianza)",
+                     zeroline=True, zerolinecolor=AXIS, row=1, col=1)
+
+    angle = np.linspace(0, 2 * np.pi, 200)
+    fig.add_trace(go.Scatter(x=np.cos(angle), y=np.sin(angle), mode="lines", line=dict(color=AXIS, width=1),
+                             hoverinfo="skip", showlegend=False), row=1, col=2)
+    labels = {"total_power": "Potencia total", "delta_rel": "Delta rel.", "theta_rel": "Theta rel.",
+              "alpha_rel": "Alfa rel.", "sigma_rel": "Sigma rel.", "beta_rel": "Beta rel.",
+              "sample_entropy": "Sample Entropy"}
+    tips = loadings[["PC1", "PC2"]]
+    for variable, (pc1, pc2) in tips.iterrows():
+        fig.add_annotation(x=pc1, y=pc2, ax=0, ay=0, xref="x2", yref="y2", axref="x2", ayref="y2",
+                           showarrow=True, arrowhead=2, arrowsize=1, arrowwidth=1.5, arrowcolor=INK_SECONDARY)
+        # Si hay flechas que terminan cerca, la de mayor PC2 lleva la etiqueta arriba y la de menor, abajo.
+        near = tips[np.hypot(tips["PC1"] - pc1, tips["PC2"] - pc2) < 0.25]
+        yanchor = ("middle" if len(near) == 1 else "bottom" if pc2 == near["PC2"].max()
+                   else "top" if pc2 == near["PC2"].min() else "middle")
+        fig.add_annotation(x=pc1, y=pc2, xref="x2", yref="y2", text=labels.get(variable, variable), showarrow=False,
+                           xanchor="right" if pc1 < 0 else "left", yanchor=yanchor, xshift=-6 if pc1 < 0 else 6,
+                           font=dict(size=11, color=INK))
+    fig.update_xaxes(range=[-1.6, 1.6], title="PC1", zeroline=True, zerolinecolor=AXIS, row=1, col=2)
+    fig.update_yaxes(range=[-1.15, 1.15], title="PC2", zeroline=True, zerolinecolor=AXIS,
+                     scaleanchor="x2", scaleratio=1, row=1, col=2)
+    fig = _style(fig, "PCA de las features por etapa de sueño", height=560)
+    fig.update_layout(margin=dict(t=120), legend=dict(y=1.12))
+    fig.update_annotations(selector=dict(text="Épocas y centro de cada etapa"), font=dict(size=12, color=INK_SECONDARY))
+    fig.update_annotations(selector=dict(text="Peso de cada variable"), font=dict(size=12, color=INK_SECONDARY))
+    return fig
+
+
+def pca_scree(variance: pd.DataFrame) -> go.Figure:
+    """¿Cuántas componentes retener? Izquierda: autovalor por componente (codo y criterio de Kaiser).
+    Derecha: varianza explicada acumulada.
+
+    `variance`: tabla `variance` de multivariate.pca_by_stage.
+    """
+    components = list(variance.index)
+    fig = make_subplots(rows=1, cols=2, horizontal_spacing=0.12,
+                        subplot_titles=["Autovalor por componente", "Varianza explicada acumulada"])
+    fig.add_trace(go.Scatter(
+        x=components, y=variance["autovalor"], mode="lines+markers", name="Autovalor",
+        line=dict(color=STAGE_COLORS["N2"], width=2), marker=dict(size=9, line=dict(color=SURFACE, width=2)),
+        hovertemplate="%{x}: autovalor %{y:.2f}<extra></extra>", showlegend=False), row=1, col=1)
+    fig.add_hline(y=1, line=dict(color=INK_MUTED, width=1.5, dash="dash"), row=1, col=1,
+                  annotation_text="Kaiser: autovalor = 1", annotation_position="top right",
+                  annotation_font=dict(size=11, color=INK_SECONDARY))
+    fig.add_trace(go.Scatter(
+        x=components, y=100 * variance["varianza acumulada"], mode="lines+markers", name="Acumulada",
+        line=dict(color=STAGE_COLORS["N3"], width=2), marker=dict(size=9, line=dict(color=SURFACE, width=2)),
+        text=[f"{100 * v:.0f} %" for v in variance["varianza acumulada"]],
+        textposition=["bottom right"] * (len(components) - 1) + ["bottom left"],
+        hovertemplate="%{x}: %{y:.1f} % acumulado<extra></extra>", showlegend=False), row=1, col=2)
+    fig.data[-1].mode = "lines+markers+text"
+    fig.update_yaxes(title="Autovalor", rangemode="tozero", row=1, col=1)
+    fig.update_yaxes(title="Varianza acumulada [%]", range=[0, 105], row=1, col=2)
+    fig = _style(fig, "Elección de la cantidad de componentes", height=400)
+    fig.update_annotations(font=dict(size=12, color=INK_SECONDARY))
+    return fig

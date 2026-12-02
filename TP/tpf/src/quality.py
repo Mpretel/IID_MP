@@ -5,9 +5,14 @@ Distinción metodológica central:
     suelto -> señal plana, saturación del conversor -> señal recortada,
     valores no finitos). Se detecta con criterios *físicos* sobre la señal y se
     marca con `is_artifact` / `artifact_reason`. Las filas se CONSERVAN.
-  - OUTLIER ESTADÍSTICO: valor extremo respecto de la distribución
-    (regla de Tukey, 1.5·IQR). Puede ser fisiología real (p. ej. ondas lentas
-    de gran amplitud en N3), por eso es solo informativo y NUNCA elimina filas.
+  - OUTLIER ESTADÍSTICO: época extrema respecto de las demás de su registro,
+    canal y etapa. Puede ser fisiología real (p. ej. ondas lentas de gran
+    amplitud en N3), por eso es solo informativo y NUNCA elimina filas.
+    Se miran 7 variables de dos formas:
+      * por variable (Tukey, 1.5·IQR): `outlier_features` lista las variables
+        fuera de rango;
+      * todas a la vez (distancia de Mahalanobis + Tukey sobre la distancia):
+        es la marca final, `is_stat_outlier`.
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ _LOG_SCALE_SUFFIXES = ("_abs", "total_power")
 IQR_FEATURES = ["delta_abs", "total_power", "delta_rel", "alpha_rel",
                 "sample_entropy", "rms", "peak_to_peak"]
 IQR_FACTOR = 1.5
+MIN_GROUP_SIZE = 20  # grupos más chicos no se evalúan con Mahalanobis
 
 
 def flag_artifacts(epochs_uv: np.ndarray, n_clipped: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -60,15 +66,11 @@ def flag_artifacts(epochs_uv: np.ndarray, n_clipped: np.ndarray) -> tuple[np.nda
     return is_artifact, reasons
 
 
-def flag_statistical_outliers(features: pd.DataFrame,
-                              group_cols: list[str] = ["recording_id", "channel", "stage"]) -> pd.DataFrame:
-    """Agrega `outlier_features`: lista de features fuera de [Q1 - 1.5·IQR, Q3 + 1.5·IQR].
+def tukey_flags(features: pd.DataFrame, group_cols: list[str]) -> pd.DataFrame:
+    """Marca por variable: True si el valor cae fuera de [Q1 - 1.5·IQR, Q3 + 1.5·IQR] de su grupo.
 
-    Se calcula dentro de cada grupo registro × canal × etapa: las distribuciones
-    difieren legítimamente entre etapas (N3 tiene más delta que REM por definición)
-    y entre noches. Con una referencia entre registros, la regla marca personas o
-    ganancias del equipo, no epochs raros. Excluye artefactos del cálculo de
-    cuartiles. Solo informativo.
+    Los cuartiles se calculan dentro de cada grupo (registro × canal × etapa) y sin artefactos;
+    la potencia absoluta delta y la total se evalúan en log10.
     """
     flags = pd.DataFrame(False, index=features.index, columns=IQR_FEATURES)
     clean = ~features["is_artifact"]
@@ -84,9 +86,60 @@ def flag_statistical_outliers(features: pd.DataFrame,
         bounds = features[group_cols].join(quartiles, on=group_cols)
         iqr = bounds["q3"] - bounds["q1"]
         flags[col] = (values < bounds["q1"] - IQR_FACTOR * iqr) | (values > bounds["q3"] + IQR_FACTOR * iqr)
+    return flags
+
+
+def mahalanobis_distances(features: pd.DataFrame, group_cols: list[str]) -> pd.DataFrame:
+    """Distancia de Mahalanobis de cada época al centro de su grupo y marca de Tukey sobre ella.
+
+    `group_cols` termina en la columna de la etapa. Solo se evalúan épocas sin artefactos de las
+    5 etapas, en grupos de al menos MIN_GROUP_SIZE épocas:
+      1. las 7 variables (potencia absoluta delta y total en log10) se escalan dentro de cada
+         grupo con (valor - mediana) / IQR;
+      2. la distancia usa la matriz de covarianza de todas las épocas juntas, que descuenta que
+         varias variables miden lo mismo (p. ej. la amplitud);
+      3. Tukey sobre la distancia dentro de cada grupo: outlier si d > Q3 + 1.5·IQR.
+    Devuelve `distance`, `limit` e `is_mv_outlier`, con el índice de las filas evaluadas.
+    """
+    stage = group_cols[-1]
+    data = features[~features["is_artifact"] & features[stage].astype(str).isin(config.SCORED_STAGES)]
+    values = data[IQR_FEATURES].copy()
+    for col in IQR_FEATURES:
+        if col.endswith(_LOG_SCALE_SUFFIXES):
+            values[col] = np.log10(values[col].where(values[col] > 0))
+    keys = data[group_cols].astype(str)
+    values = values[values.groupby([keys[c] for c in group_cols])[IQR_FEATURES[0]].transform("size") >= MIN_GROUP_SIZE]
+    keys = keys.loc[values.index]
+    groups = values.groupby([keys[c] for c in group_cols])
+    q1, median, q3 = (groups.transform(lambda s, q=q: s.quantile(q)) for q in (0.25, 0.5, 0.75))
+    z = ((values - median) / (q3 - q1)).replace([np.inf, -np.inf], np.nan).dropna()
+    keys = keys.loc[z.index]
+
+    inverse = np.linalg.inv(np.cov(z.to_numpy(), rowvar=False))
+    distance = pd.Series(np.sqrt(np.einsum("ij,jk,ik->i", z.to_numpy(), inverse, z.to_numpy())), index=z.index)
+    by_group = distance.groupby([keys[c] for c in group_cols])
+    d1, d3 = by_group.transform(lambda s: s.quantile(0.25)), by_group.transform(lambda s: s.quantile(0.75))
+    limit = d3 + IQR_FACTOR * (d3 - d1)
+    return pd.DataFrame({"distance": distance, "limit": limit, "is_mv_outlier": distance > limit})
+
+
+def flag_statistical_outliers(features: pd.DataFrame,
+                              group_cols: list[str] = ["recording_id", "channel", "stage"]) -> pd.DataFrame:
+    """Agrega las marcas de outlier, calculadas dentro de cada grupo registro × canal × etapa.
+
+    - `outlier_features`: variables fuera de rango según Tukey por variable (detalle).
+    - `is_stat_outlier`: marca final, multivariada (Mahalanobis + Tukey sobre la distancia).
+      Las épocas no evaluadas (artefactos, sin etapa o en grupos chicos) quedan en False.
+
+    Las distribuciones difieren legítimamente entre etapas (N3 tiene más delta que REM por
+    definición) y entre noches: con una referencia entre registros, la regla marcaría personas o
+    ganancias del equipo, no épocas raras. Solo informativo.
+    """
+    flags = tukey_flags(features, group_cols)
     out = features.copy()
     out["outlier_features"] = flags.apply(lambda row: ";".join(flags.columns[row]) or None, axis=1)
-    out["is_stat_outlier"] = out["outlier_features"].notna()
+    out["is_stat_outlier"] = False
+    out.loc[mahalanobis_distances(features, group_cols).query("is_mv_outlier").index, "is_stat_outlier"] = True
     return out
 
 
@@ -100,7 +153,7 @@ def count_clipped_samples(epochs_uv: np.ndarray, low_uv: float, high_uv: float, 
 
 
 # ---------------------------------------------------------------------------
-# Resumen de los outliers de Tukey (tabla y datos del gráfico del notebook)
+# Resumen de los outliers (tablas y datos de los gráficos del notebook)
 # ---------------------------------------------------------------------------
 def _plain(tidy: pd.DataFrame) -> pd.DataFrame:
     """Copia con claves de texto, para agrupar sin combinaciones vacías de categorías."""
@@ -144,3 +197,28 @@ def tukey_view(tidy: pd.DataFrame, recording_id: str, channel: str) -> pd.DataFr
         part["low"], part["high"] = part["q1"] - IQR_FACTOR * iqr, part["q3"] + IQR_FACTOR * iqr
         parts.append(part)
     return pd.concat(parts, ignore_index=True)
+
+
+def outlier_rate_by_stage(tidy: pd.DataFrame) -> pd.DataFrame:
+    """% de épocas marcadas por etapa: por variable (alguna en `outlier_features`), multivariado
+    (`is_stat_outlier`), ambos y solo multivariado. Excluye artefactos y épocas sin etapa."""
+    data = _plain(tidy[~tidy["is_artifact"] & tidy["sleep_stage"].isin(config.SCORED_STAGES)])
+    uni, mv = data["outlier_features"].notna(), data["is_stat_outlier"]
+    flags = pd.DataFrame({"por variable (%)": uni, "multivariado (%)": mv,
+                          "ambos (%)": uni & mv, "solo multivariado (%)": mv & ~uni})
+    by_stage = flags.groupby(data["sleep_stage"]).mean().reindex(config.SCORED_STAGES)
+    by_stage.loc["Total"] = flags.mean()
+    return by_stage.mul(100).round(1)
+
+
+def mahalanobis_view(tidy: pd.DataFrame, recording_id: str, channel: str) -> pd.DataFrame:
+    """Distancia, límite de Tukey y marca de cada época de un registro y canal (datos del gráfico).
+
+    La distancia se recalcula con mahalanobis_distances sobre toda la tabla (la covarianza es de
+    todas las épocas juntas), y la marca es `is_stat_outlier`, la del pipeline.
+    """
+    data = _plain(tidy)
+    result = mahalanobis_distances(data, ["recording_id", "channel", "sleep_stage"])
+    view = data.loc[result.index, ["recording_id", "channel", "sleep_stage", "epoch_number", "is_stat_outlier"]]
+    view = view.join(result[["distance", "limit"]]).rename(columns={"sleep_stage": "stage"})
+    return view[(view["recording_id"] == recording_id) & (view["channel"] == channel)].reset_index(drop=True)

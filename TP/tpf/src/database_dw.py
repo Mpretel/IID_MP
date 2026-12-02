@@ -17,7 +17,7 @@ grupo etario son una jerarquía dentro de dim_recording
 A diferencia del OLTP, acá la redundancia es deliberada: se materializan la
 potencia total, las relativas y el tiempo desde el inicio del sueño para que las
 consultas analíticas sean simples (un JOIN por dimensión) y rápidas.
-También se guarda la marca de outlier de Tukey (is_stat_outlier), para que el dashboard pueda
+También se guarda la marca de outlier multivariada (is_stat_outlier), para que el dashboard pueda
 incluir o excluir esas épocas; las consultas del análisis las incluyen.
 """
 
@@ -67,7 +67,7 @@ CREATE TABLE fact_eeg_epoch (
     rms              REAL,
     peak_to_peak     REAL,
     is_artifact      INTEGER NOT NULL,
-    is_stat_outlier  INTEGER NOT NULL,     -- Tukey por registro × canal × etapa (solo informativo)
+    is_stat_outlier  INTEGER NOT NULL,     -- Mahalanobis + Tukey por registro × canal × etapa (solo informativo)
     PRIMARY KEY (recording_key, epoch_number, channel_key)   -- la clave es el grano
 );
 
@@ -135,7 +135,7 @@ def transform(data: pd.DataFrame) -> dict[str, pd.DataFrame]:
     # stage_key se asigna en el orden de stage_id (W, N1, N2, N3, REM): las consultas ordenan por la clave.
     dim_sleep_stage = _with_key(stages, "stage_key", ["stage_id"]).drop(columns="stage_id")
 
-    # Hechos: marca de outlier de Tukey dentro de cada noche (misma regla que la tabla tidy).
+    # Hechos: marca de outlier multivariada dentro de cada noche (misma regla que la tabla tidy).
     facts = quality.flag_statistical_outliers(data, group_cols=["recording_id", "channel", "stage"])
     # Tiempo desde el inicio del sueño (primera época de N1, N2, N3 o REM de cada noche).
     sleep_onset = (facts[facts["stage"].isin(["N1", "N2", "N3", "REM"])]
